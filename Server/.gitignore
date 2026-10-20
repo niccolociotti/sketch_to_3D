@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+*.pyo
+venv/
+.venv/
+.env
+
+# Pesi modelli — NON committare
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+models/
+ComfyUI/models/
+
+# Output runtime
+data/
+
+.ipynb_checkpoints/
+.DS_Store
+.vscode/
+.idea/
+NeuralSketch2Surf/
+.local-deps/
