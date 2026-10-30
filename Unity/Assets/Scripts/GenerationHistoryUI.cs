@@ -1,4 +1,4 @@
-﻿using System.Collections;
+using System.Collections;
 using System.Collections.Generic;
 using Meta.WitAi;
 using Meta.WitAi.Configuration;
@@ -11,6 +11,139 @@ using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
+[DefaultExecutionOrder(-100)]
+public sealed class QuestCanvasRay : MonoBehaviour, Oculus.Interaction.ISelector
+{
+    public event System.Action WhenSelected = delegate { };
+    public event System.Action WhenUnselected = delegate { };
+    public static bool IsPointingAtUI { get; private set; }
+    private Oculus.Interaction.RayInteractor ray;
+    private OVRCameraRig rig;
+    private LineRenderer beam;
+    private Material beamMaterial;
+    private bool selected, previousButton;
+    private Transform origin;
+    private static Oculus.Interaction.ControllerPointerPose[] controllerPointers;
+    private static float nextPointerSearch;
+    private readonly List<Behaviour> replacedRays = new List<Behaviour>();
+    private readonly List<GameObject> replacedVisuals = new List<GameObject>();
+    private float nextRaySearch;
+
+    public static bool TryGetControllerPointer(bool right, out Transform pointer)
+    {
+        pointer = null;
+        if (controllerPointers == null || Time.unscaledTime >= nextPointerSearch) {
+            controllerPointers = FindObjectsByType<Oculus.Interaction.ControllerPointerPose>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            nextPointerSearch = Time.unscaledTime + 1f;
+        }
+        foreach (var pose in controllerPointers) {
+            if (pose == null || !pose.isActiveAndEnabled || pose.Controller == null || !pose.Controller.IsPoseValid) continue;
+            bool isRight = pose.Controller.Handedness == Oculus.Interaction.Input.Handedness.Right;
+            if (isRight != right) continue;
+            // PokeLocation is the visible white sphere, including the SDK's calibrated offset.
+            if (pose.name == "PokeLocation") { pointer = pose.transform; return true; }
+            if (pointer == null) pointer = pose.transform;
+        }
+        return pointer != null;
+    }
+
+    private void SuppressDuplicateControllerRays()
+    {
+        if (Time.unscaledTime < nextRaySearch) return;
+        nextRaySearch = Time.unscaledTime + 1f;
+        foreach (var existing in FindObjectsByType<Oculus.Interaction.RayInteractor>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)) {
+            if (existing == ray || !existing.enabled) continue;
+            // Only controller rays; leave hand tracking and near-touch interactions intact.
+            if (existing.GetComponentInChildren<Oculus.Interaction.ControllerPointerPose>(true) == null) continue;
+            existing.enabled = false;
+            if (!replacedRays.Contains(existing)) replacedRays.Add(existing);
+            foreach (Transform child in existing.GetComponentsInChildren<Transform>(true)) {
+                if ((child.name == "Visuals" || child.name == "RayVisual" || child.name == "RaycasterCursorVisual") && child.gameObject.activeSelf) {
+                    replacedVisuals.Add(child.gameObject);
+                    child.gameObject.SetActive(false);
+                }
+            }
+        }
+    }
+
+    public static void Install(Canvas canvas, FingerTrailTrigger drawing)
+    {
+        if (canvas == null || canvas.renderMode != RenderMode.WorldSpace) return;
+        foreach (var pointable in canvas.GetComponentsInChildren<Oculus.Interaction.PointableCanvas>(true)) {
+            var surface = pointable.GetComponentInChildren<Oculus.Interaction.Surfaces.ClippedPlaneSurface>(true);
+            if (surface == null || pointable.GetComponent<Oculus.Interaction.RayInteractable>() != null) continue;
+            var interactable = pointable.gameObject.AddComponent<Oculus.Interaction.RayInteractable>();
+            interactable.InjectAllRayInteractable(surface);
+            interactable.InjectOptionalPointableElement(pointable);
+        }
+        var pointer = canvas.GetComponent<QuestCanvasRay>();
+        if (pointer == null) pointer = canvas.gameObject.AddComponent<QuestCanvasRay>();
+    }
+
+    private void Update()
+    {
+        if (rig == null) rig = FindFirstObjectByType<OVRCameraRig>();
+        if (rig == null) return;
+        Transform anchor = TryGetControllerPointer(true, out Transform pointer) ? pointer : rig.rightControllerAnchor;
+        if (anchor == null) return;
+        if (ray == null) {
+            var rayObject = new GameObject("UIControllerRay");
+            rayObject.transform.SetParent(transform, false);
+            rayObject.SetActive(false);
+            ray = rayObject.AddComponent<Oculus.Interaction.RayInteractor>();
+            ray.InjectAllRayInteractor(this, anchor);
+            ray.MaxRayLength = 5f;
+            beam = rayObject.AddComponent<LineRenderer>();
+            beam.useWorldSpace = true;
+            beam.positionCount = 2;
+            beam.startWidth = beam.endWidth = 0.0015f;
+            Shader shader = Shader.Find("Universal Render Pipeline/Unlit") ?? Shader.Find("Unlit/Color");
+            if (shader != null) {
+                beamMaterial = new Material(shader);
+                beamMaterial.color = Color.cyan;
+                beam.sharedMaterial = beamMaterial;
+            }
+            beam.enabled = false;
+            rayObject.SetActive(true);
+        }
+        SuppressDuplicateControllerRays();
+        if (origin != anchor) {
+            if (selected) { WhenUnselected(); selected = false; }
+            origin = anchor;
+            ray.InjectRayOrigin(anchor);
+        }
+        bool held = OVRInput.Get(OVRInput.RawButton.A);
+        if (held && !previousButton && ray.CollisionInfo.HasValue && !GenerationHistoryUI.BothGripsPressed) {
+            selected = true;
+            WhenSelected();
+        }
+        if (!held && selected) { WhenUnselected(); selected = false; }
+        previousButton = held;
+    }
+
+    private void LateUpdate()
+    {
+        IsPointingAtUI = ray != null && (ray.CollisionInfo.HasValue || selected);
+        if (beam == null) return;
+        beam.enabled = IsPointingAtUI && origin != null;
+        if (beam.enabled) { beam.SetPosition(0, ray.Origin); beam.SetPosition(1, ray.End); }
+    }
+
+    private void OnDisable()
+    {
+        if (selected) WhenUnselected();
+        selected = previousButton = false;
+        IsPointingAtUI = false;
+        if (beam != null) beam.enabled = false;
+    }
+    private void OnDestroy() {
+        foreach (var existing in replacedRays) if (existing != null) existing.enabled = true;
+        foreach (var visual in replacedVisuals) if (visual != null) visual.SetActive(true);
+        controllerPointers = null;
+        if (beamMaterial != null) Destroy(beamMaterial);
+    }
+}
+
 public class GenerationHistoryUI : MonoBehaviour
 {
     public static bool IsImageEditing { get; private set; }
@@ -19,6 +152,7 @@ public class GenerationHistoryUI : MonoBehaviour
     private GameObject spatialTexturePage;
     private GameObject spatialToolsPage;
     private Button toolsPageTab, freehandToolButton, straightToolButton;
+    private Toggle generationSnapToggle, spatialSnapToggle;
     private readonly Dictionary<FingerTrailTrigger.DrawingTool, Button> shapeToolButtons = new Dictionary<FingerTrailTrigger.DrawingTool, Button>();
     private GameObject spatialTabs;
     private GameObject spatialFeedback;
@@ -41,6 +175,7 @@ public class GenerationHistoryUI : MonoBehaviour
     private bool movingPanel;
     private Vector3 grabMidpoint;
     private Vector3 grabPanelPosition;
+    private Quaternion grabPanelRotation, grabHandsRotation;
     private CanvasGroup moveCanvasGroup;
     private bool previousBlocksRaycasts;
 
@@ -70,11 +205,21 @@ public class GenerationHistoryUI : MonoBehaviour
             StopMovingPanel();
             return;
         }
-        Vector3 midpoint = (moveRig.leftHandAnchor.position + moveRig.rightHandAnchor.position) * 0.5f;
+        Transform left = moveRig.leftControllerAnchor != null ? moveRig.leftControllerAnchor : moveRig.leftHandAnchor;
+        Transform right = moveRig.rightControllerAnchor != null ? moveRig.rightControllerAnchor : moveRig.rightHandAnchor;
+        Vector3 midpoint = (left.position + right.position) * 0.5f;
+        Vector3 axis = right.position - left.position;
+        axis.y = 0f;
+        if (axis.sqrMagnitude < 0.0025f) { StopMovingPanel(); return; }
+        Quaternion handsRotation = Quaternion.LookRotation(axis.normalized, Vector3.up);
         if (!movingPanel)
         {
             grabMidpoint = midpoint;
             grabPanelPosition = targetCanvas.transform.position;
+            Vector3 forward = Vector3.ProjectOnPlane(targetCanvas.transform.forward, Vector3.up);
+            if (forward.sqrMagnitude < 0.001f) forward = Vector3.forward;
+            grabPanelRotation = Quaternion.LookRotation(forward.normalized, Vector3.up);
+            grabHandsRotation = handsRotation;
             moveCanvasGroup = rootPanel.GetComponent<CanvasGroup>();
             if (moveCanvasGroup == null) moveCanvasGroup = rootPanel.AddComponent<CanvasGroup>();
             previousBlocksRaycasts = moveCanvasGroup.blocksRaycasts;
@@ -82,7 +227,9 @@ public class GenerationHistoryUI : MonoBehaviour
             if (imageEditor != null) imageEditor.EndStroke();
             movingPanel = true;
         }
-        targetCanvas.transform.position = grabPanelPosition + midpoint - grabMidpoint;
+        Quaternion delta = handsRotation * Quaternion.Inverse(grabHandsRotation);
+        targetCanvas.transform.SetPositionAndRotation(midpoint + delta * (grabPanelPosition - grabMidpoint),
+            delta * grabPanelRotation);
     }
     private GameObject editingPage;
     private GeneratedImageEditor imageEditor;
@@ -187,6 +334,7 @@ public class GenerationHistoryUI : MonoBehaviour
         ResolveCanvas();
         HideLegacyControls();
         BuildUI();
+        QuestCanvasRay.Install(targetCanvas, fingerTrailTrigger);
         var restored = GenerationHistorySession.Restore(SceneManager.GetActiveScene().path, history);
         if (restored != null) SelectResult(restored);
         ShowPage(restored != null ? previewPage : modeSelectionPage);
@@ -196,6 +344,10 @@ public class GenerationHistoryUI : MonoBehaviour
     private void Update()
     {
         RefreshPromptText();
+        if (fingerTrailTrigger != null) {
+            if (generationSnapToggle != null) generationSnapToggle.SetIsOnWithoutNotify(fingerTrailTrigger.SnapEnabled);
+            if (spatialSnapToggle != null) spatialSnapToggle.SetIsOnWithoutNotify(fingerTrailTrigger.SnapEnabled);
+        }
         if (spatialToolsPage != null && spatialToolsPage.activeSelf && fingerTrailTrigger != null)
         {
             SetButtonColor(freehandToolButton, fingerTrailTrigger.ActiveTool == FingerTrailTrigger.DrawingTool.Libero ? selectedColor : idleColor);
@@ -514,7 +666,7 @@ public class GenerationHistoryUI : MonoBehaviour
         AddText("SpatialToolsTitle", spatialToolsPage.transform, "Strumenti di disegno",
             20, FontStyles.Bold, TextAlignmentOptions.Left, 34);
         AddText("SpatialToolsHint", spatialToolsPage.transform,
-            "Forme: orienta il controller, premi e trascina. Rettangoli: da un angolo; cerchi ed ellissi: dal centro. Rilascia per confermare.",
+            "Forme: trigger e trascina per dimensionare; ruota per orientare. Con le guide, l'allineamento è automatico. Rilascia il trigger per confermare.",
             14, FontStyles.Normal, TextAlignmentOptions.Left, 58);
         freehandToolButton = CreateButton("FreehandTool", spatialToolsPage.transform, "Libero", () => {
             if (fingerTrailTrigger != null) fingerTrailTrigger.SetStraightLineMode(false);
@@ -541,8 +693,25 @@ public class GenerationHistoryUI : MonoBehaviour
             shapeToolButtons.Add(tool, button);
         }
         Toggle snap = CreateToggle("AutomaticSnap", spatialToolsPage.transform, "Snap automatico", fingerTrailTrigger != null && fingerTrailTrigger.SnapEnabled);
+        spatialSnapToggle = snap;
         snap.interactable = fingerTrailTrigger != null;
         snap.onValueChanged.AddListener(enabled => { if (fingerTrailTrigger != null) fingerTrailTrigger.SnapEnabled = enabled; });
+        Toggle guides = CreateToggle("AlignmentGuides", spatialToolsPage.transform, "Guide di allineamento 3D", false);
+        guides.interactable = fingerTrailTrigger != null;
+        Button plane = null;
+        plane = CreateButton("GuidePlane", spatialToolsPage.transform, "Orientamento figure: frontale", () => {
+            if (fingerTrailTrigger == null) return;
+            fingerTrailTrigger.CycleAlignmentPlane();
+            var selected = fingerTrailTrigger.AlignmentPlane;
+            plane.GetComponentInChildren<TextMeshProUGUI>().text = "Orientamento figure: " +
+                (selected == FingerTrailTrigger.GuidePlane.XZ ? "orizzontale" :
+                 selected == FingerTrailTrigger.GuidePlane.YZ ? "laterale" : "frontale");
+        });
+        plane.interactable = false;
+        guides.onValueChanged.AddListener(enabled => {
+            if (fingerTrailTrigger != null) fingerTrailTrigger.SetAlignmentGuides(enabled);
+            plane.interactable = enabled && fingerTrailTrigger != null;
+        });
         var toolsInteraction = CreateButton("ToolsMeshInteraction", spatialToolsPage.transform,
             "Manipola mesh", spatialMeshClient.ToggleMeshInteraction);
         spatialMeshClient.toolsInteractionLabel = toolsInteraction.GetComponentInChildren<TextMeshProUGUI>();
@@ -578,14 +747,60 @@ public class GenerationHistoryUI : MonoBehaviour
             14, FontStyles.Normal, TextAlignmentOptions.Left, 50);
         spatialMeshClient.texturePrompt = CreatePromptField("SpatialTexturePrompt", spatialTexturePage.transform,
             "Descrivi colori e materiali dell'oggetto...");
+        Toggle scribbleToggle = CreateToggle("TextureControlNetScribble", spatialTexturePage.transform,
+            "ControlNet Scribble", spatialMeshClient.useControlNetScribble);
         spatialMeshClient.generateTextureImageButton = CreateButton("GenerateTextureReference", spatialTexturePage.transform,
             "Genera / rigenera immagine", spatialMeshClient.GenerateTextureImage);
         spatialMeshClient.generateTextureImageButton.interactable = false;
-        GameObject referenceFrame = CreateRect("TextureReferenceFrame", spatialTexturePage.transform, new Vector2(0, 230));
-        RawImage reference = CreateRawImage("TextureReferenceImage", referenceFrame.transform, new Vector2(220, 220));
+        GameObject referenceFrame = CreateRect("TextureReferenceFrame", spatialTexturePage.transform, new Vector2(0, 196));
+        var previews = referenceFrame.AddComponent<HorizontalLayoutGroup>();
+        previews.spacing = 8;
+        previews.childControlWidth = true;
+        previews.childControlHeight = true;
+        previews.childForceExpandWidth = true;
+        previews.childForceExpandHeight = true;
+        GameObject frontColumn = CreateRect("FrontRenderColumn", referenceFrame.transform, Vector2.zero);
+        GameObject referenceColumn = CreateRect("ReferenceColumn", referenceFrame.transform, Vector2.zero);
+        foreach (GameObject column in new[] { frontColumn, referenceColumn }) {
+            var layout = column.AddComponent<VerticalLayoutGroup>();
+            layout.spacing = 8;
+            layout.childControlWidth = false;
+            layout.childControlHeight = false;
+            layout.childForceExpandWidth = false;
+            layout.childForceExpandHeight = false;
+            layout.childAlignment = TextAnchor.UpperCenter;
+        }
+        var frontLabel = AddText("FrontRenderLabel", frontColumn.transform, "Sketch a 3/4", 14, FontStyles.Bold, TextAlignmentOptions.Center, 28);
+        frontLabel.rectTransform.sizeDelta = new Vector2(170, 28);
+        var referenceLabel = AddText("ReferenceLabel", referenceColumn.transform, "Riferimento texture", 14, FontStyles.Bold, TextAlignmentOptions.Center, 28);
+        referenceLabel.rectTransform.sizeDelta = new Vector2(170, 28);
+        spatialMeshClient.frontRenderImage = CreateRawImage("MeshFrontRender", frontColumn.transform, new Vector2(160, 160));
+        spatialMeshClient.frontRenderImage.color = Color.clear;
+        RawImage reference = CreateRawImage("TextureReferenceImage", referenceColumn.transform, new Vector2(160, 160));
         reference.rectTransform.anchorMin = reference.rectTransform.anchorMax = new Vector2(0.5f, 0.5f);
         reference.raycastTarget = false; reference.color = Color.clear;
         spatialMeshClient.textureImage = reference;
+        GameObject sketchControls = CreateRect("SketchControls", spatialTexturePage.transform, new Vector2(0, 58));
+        var sketchControlsLayout = sketchControls.AddComponent<HorizontalLayoutGroup>();
+        sketchControlsLayout.spacing = 8;
+        sketchControlsLayout.childControlWidth = true;
+        sketchControlsLayout.childControlHeight = false;
+        sketchControlsLayout.childForceExpandWidth = true;
+        sketchControlsLayout.childForceExpandHeight = false;
+        CreateSliderRow("Sensibilità bordi", sketchControls.transform, 0f, 1f, spatialMeshClient.sketchSensitivity,
+            false, 0.05f, spatialMeshClient.SetSketchSensitivity);
+        CreateSliderRow("Spessore linee (px)", sketchControls.transform, 3f, 6f, spatialMeshClient.sketchThickness,
+            true, 1f, spatialMeshClient.SetSketchThickness);
+        UnityEngine.Events.UnityAction<bool> updateReferenceLayout = enabled => {
+            spatialMeshClient.useControlNetScribble = enabled;
+            frontColumn.SetActive(enabled);
+            sketchControls.SetActive(enabled);
+            ((RectTransform)referenceFrame.transform).SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, enabled ? 196f : 256f);
+            spatialMeshClient.SetReferencePreviewSize(enabled ? 160f : 220f);
+            LayoutRebuilder.MarkLayoutForRebuild((RectTransform)spatialTexturePage.transform);
+        };
+        scribbleToggle.onValueChanged.AddListener(updateReferenceLayout);
+        updateReferenceLayout(scribbleToggle.isOn);
         spatialMeshClient.applyTextureButton = CreateButton("ApplySpatialTexture", spatialTexturePage.transform,
             "Applica texture", spatialMeshClient.ApplyTexture);
         spatialMeshClient.applyTextureButton.interactable = false;
@@ -616,7 +831,7 @@ public class GenerationHistoryUI : MonoBehaviour
     private void BuildPlanarPage()
     {
         AddText("Sketch2DHint", planarPage.transform,
-            "Penna e gomma: tieni premuto il grilletto puntando il foglio. Il tocco non disegna. Entrambi i grip: sposta il pannello.",
+            "Penna e gomma: tieni premuto il grilletto puntando il foglio. Il tocco non disegna. Entrambi i grip: sposta e ruota il pannello.",
             13, FontStyles.Normal, TextAlignmentOptions.Left, 50);
         GameObject frame = CreateRect("Sketch2DFrame", planarPage.transform, new Vector2(0, 340));
         RawImage paper = CreateRawImage("Sketch2DPaper", frame.transform, new Vector2(340, 340));
@@ -771,6 +986,12 @@ public class GenerationHistoryUI : MonoBehaviour
 
     private void BuildParametersPage()
     {
+        generationSnapToggle = CreateToggle("GenerationSpatialSnap", parametersPage.transform,
+            "Snap disegno nello spazio", fingerTrailTrigger != null && fingerTrailTrigger.SnapEnabled);
+        generationSnapToggle.interactable = fingerTrailTrigger != null;
+        generationSnapToggle.onValueChanged.AddListener(enabled => {
+            if (fingerTrailTrigger != null) fingerTrailTrigger.SnapEnabled = enabled;
+        });
         AddText("PromptLabel", parametersPage.transform, "Prompt corrente", 16, FontStyles.Bold, TextAlignmentOptions.Left, 24);
         string prompt = flaskSender != null ? flaskSender.aiPrompt : "";
         generationPrompt = CreatePromptField("GenerationPrompt", parametersPage.transform, "Descrivi l'oggetto...");
@@ -1296,7 +1517,7 @@ public class GenerationHistoryUI : MonoBehaviour
         if (spatialMeshTab != null) spatialMeshTab.gameObject.SetActive(false);
         if (changeModeButton != null) changeModeButton.gameObject.SetActive(!IsSelectingMode);
         if (IsSelectingMode) SetStatus("Scegli come creare il tuo modello 3D.");
-        float height = IsSelectingMode ? 550f : meshMode ? 930f : page == parametersPage ? panelSize.y + 50f : page == planarPage ? 860f : page == previewPage ? 830f : 850f;
+        float height = IsSelectingMode ? 550f : page == spatialToolsPage ? 1030f : page == spatialTexturePage ? 980f : meshMode ? 930f : page == parametersPage ? panelSize.y + 100f : page == planarPage ? 860f : page == previewPage ? 830f : 850f;
         ((RectTransform)rootPanel.transform).SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, height);
         if (page != null)
             ((RectTransform)page.transform).SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, height - (IsSelectingMode ? 134f : meshMode ? 356f : 226f));

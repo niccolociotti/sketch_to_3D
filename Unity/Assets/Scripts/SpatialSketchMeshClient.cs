@@ -25,6 +25,27 @@ public sealed class SpatialSketchMeshClient : MonoBehaviour
     public float fidelity = 0.4f;
     public TMP_InputField texturePrompt;
     public RawImage textureImage;
+    public bool useControlNetScribble = true;
+    private float referencePreviewSize = 160f;
+
+    public void SetReferencePreviewSize(float size)
+    {
+        referencePreviewSize = size;
+        if (textureImage == null) return;
+        Texture texture = textureImage.texture;
+        float ratio = texture != null ? (float)texture.width / Mathf.Max(1, texture.height) : 1f;
+        textureImage.rectTransform.sizeDelta = ratio >= 1f
+            ? new Vector2(size, size / ratio) : new Vector2(size * ratio, size);
+    }
+    public RawImage frontRenderImage;
+    public string FrontRenderPath { get; private set; }
+    private Texture2D frontRenderTexture;
+    public float sketchSensitivity = 0.5f;
+    public int sketchThickness = 4;
+    public string FrontSketchPath { get; private set; }
+    private Texture2D frontSketchTexture;
+    private Color[] geometryPixels;
+    private Coroutine sketchRefresh;
     public Button generateTextureImageButton, applyTextureButton;
     private string currentMeshPath, referenceImagePath;
     private Texture2D referenceImage;
@@ -47,7 +68,14 @@ public sealed class SpatialSketchMeshClient : MonoBehaviour
     [Serializable] private class RequestBody { public string session_id, obj_text; public float threshold, margin; }
     [Serializable] private class ResponseBody { public string status, model3d_url, model3d_path; }
     [Serializable] private class ImageBody { public string prompt, session_id; public int seed; }
-    [Serializable] private class ImageResponse { public string status, image_path, image_url; }
+    [Serializable] private class ImageResponse { public string status, image_path, image_url, image_base64; }
+    [Serializable] private class ScribbleImageBody {
+        public string session_id, prompt, sketch_base64;
+        public bool return_base64 = true;
+        public float strength, start_percent, end_percent, cfg;
+        public int steps;
+        public long seed;
+    }
     [Serializable] private class TextureBody { public string model3d_path, image_path; }
     [Serializable] private class SmoothBody { public string model3d_path; public float fidelity; }
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
@@ -167,6 +195,7 @@ public sealed class SpatialSketchMeshClient : MonoBehaviour
             originalMeshPath = result.model3d_path;
             currentMeshPath = result.model3d_path;
             originalServerUrl = baseUrl;
+            CaptureFrontRender();
             SetStatus("Mesh pronta. Puoi disegnare e cancellare. Premi Manipola mesh per afferrarla.");
         }
     }
@@ -221,6 +250,7 @@ public sealed class SpatialSketchMeshClient : MonoBehaviour
                 activeManipulator.SetInteractable(MeshInteractionEnabled && GenerationHistoryUI.IsSpatialMeshMode);
             }
             if (previous != null) Destroy(previous);
+            CaptureFrontRender();
             // Keep the ORIGINAL sketch_recon.obj path for every smoothing request.
             SetStatus("Smoothing applicato. Puoi cambiare Fidelity e applicarlo di nuovo.");
         }
@@ -229,36 +259,72 @@ public sealed class SpatialSketchMeshClient : MonoBehaviour
     {
         if (IsGenerating) return;
         if (preview == null || string.IsNullOrWhiteSpace(currentMeshPath)) { SetStatus("Genera prima una mesh."); return; }
+        if (server == null) { SetStatus("Server non configurato."); return; }
+        if (useControlNetScribble && geometryPixels == null) { SetStatus("Sketch a 3/4 non disponibile. Genera la mesh o applica lo smoothing per ricrearlo."); return; }
         if (server != null && server.IsProcessing) { SetStatus("Attendi la generazione immagine."); return; }
         string prompt = texturePrompt != null ? texturePrompt.text.Trim() : "";
         if (prompt.Length == 0) { SetStatus("Scrivi il prompt per l'immagine di riferimento."); return; }
-        started = Time.unscaledTime; phase = "Generazione riferimento"; IsGenerating = true;
-        StartCoroutine(RunSafely(GenerateReferenceRoutine(prompt)));
+        started = Time.unscaledTime; phase = useControlNetScribble ? "Generazione riferimento · ControlNet Scribble" : "Generazione riferimento · Z-Image"; IsGenerating = true;
+        StartCoroutine(RunSafely(GenerateReferenceRoutine(prompt, useControlNetScribble)));
     }
-    private IEnumerator GenerateReferenceRoutine(string prompt)
+    private IEnumerator GenerateReferenceRoutine(string prompt, bool scribble)
     {
+        object body;
+        string endpoint;
+        if (scribble) {
+            if (sketchRefresh != null) { StopCoroutine(sketchRefresh); sketchRefresh = null; }
+            // Rebuild immediately so the request uses the latest slider settings.
+            RebuildFrontSketch();
+            if (frontSketchTexture == null) throw new InvalidOperationException("Sketch a 3/4 non disponibile.");
+            var settings = new ScribbleImageBody {
+                session_id = server.sessionId, prompt = prompt,
+                sketch_base64 = Convert.ToBase64String(frontSketchTexture.EncodeToPNG()),
+                strength = server.strength, start_percent = server.startPercent, end_percent = server.endPercent,
+                cfg = server.cfg, steps = server.steps, seed = server.seed
+            };
+            if (!(settings.strength >= 0 && settings.strength <= 1 && settings.start_percent >= 0 &&
+                settings.start_percent < settings.end_percent && settings.end_percent <= 1 && settings.cfg >= 1 &&
+                settings.cfg <= 30 && settings.steps >= 1 && settings.steps <= 100 && settings.seed >= 0 && settings.seed < 4294967296L))
+                throw new InvalidOperationException("Parametri ControlNet non validi. Controlla i parametri della generazione da sketch.");
+            endpoint = string.IsNullOrWhiteSpace(server.sketchEndpoint) ? "sketch-to-2d" : server.sketchEndpoint.TrimStart('/');
+            body = settings;
+        } else {
+            endpoint = "generate-image";
+            body = new ImageBody { prompt = prompt, session_id = server.sessionId, seed = UnityEngine.Random.Range(0, int.MaxValue) };
+        }
         ImageResponse result;
-        using (var request = Post(originalServerUrl + "generate-image",
-            new ImageBody { prompt = prompt, session_id = server.sessionId, seed = UnityEngine.Random.Range(0, int.MaxValue) }))
+        using (var request = Post(originalServerUrl + endpoint, body))
         {
+            if (scribble) request.timeout = Mathf.Max(1, server.sketchTimeout);
+            Debug.Log("[SpatialSketchMesh] Riferimento " + (scribble ? "ControlNet Scribble: " : "Z-Image: ") + request.url, this);
             activeRequest = request; yield return request.SendWebRequest(); CheckRequest(request);
             result = JsonUtility.FromJson<ImageResponse>(request.downloadHandler.text);
-            if (result == null || result.status != "ok" || string.IsNullOrWhiteSpace(result.image_path) || string.IsNullOrWhiteSpace(result.image_url))
+            if (result == null || result.status != "ok" || string.IsNullOrWhiteSpace(result.image_path) ||
+                (string.IsNullOrWhiteSpace(result.image_url) && string.IsNullOrWhiteSpace(result.image_base64)))
                 throw new InvalidOperationException("Risposta immagine non valida.");
         }
         phase = "Download riferimento";
-        using (var request = UnityWebRequestTexture.GetTexture(new Uri(new Uri(originalServerUrl), result.image_url).AbsoluteUri))
+        Texture2D downloaded;
+        if (!string.IsNullOrWhiteSpace(result.image_base64)) {
+            string encoded = result.image_base64;
+            if (encoded.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) encoded = encoded.Substring(encoded.IndexOf(',') + 1);
+            downloaded = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            bool valid = false;
+            try {
+                valid = downloaded.LoadImage(Convert.FromBase64String(encoded));
+                if (!valid) throw new InvalidOperationException("Immagine di riferimento non leggibile.");
+            } finally { if (!valid) Destroy(downloaded); }
+        } else using (var request = UnityWebRequestTexture.GetTexture(new Uri(new Uri(originalServerUrl), result.image_url).AbsoluteUri))
         {
             activeRequest = request; request.timeout = 120;
             yield return request.SendWebRequest(); CheckRequest(request);
-            Texture2D downloaded = DownloadHandlerTexture.GetContent(request);
-            if (referenceImage != null) Destroy(referenceImage);
-            referenceImage = downloaded; referenceImagePath = result.image_path;
-            if (textureImage != null) {
-                textureImage.texture = referenceImage; textureImage.color = Color.white;
-                float ratio = (float)referenceImage.width / referenceImage.height;
-                textureImage.rectTransform.sizeDelta = ratio >= 1 ? new Vector2(220, 220 / ratio) : new Vector2(220 * ratio, 220);
-            }
+            downloaded = DownloadHandlerTexture.GetContent(request);
+        }
+        if (referenceImage != null) Destroy(referenceImage);
+        referenceImage = downloaded; referenceImagePath = result.image_path;
+        if (textureImage != null) {
+            textureImage.texture = referenceImage; textureImage.color = Color.white;
+            SetReferencePreviewSize(referencePreviewSize);
         }
         SetStatus("Controlla l'immagine. Puoi rigenerarla oppure premere Applica texture.");
     }
@@ -362,6 +428,256 @@ public sealed class SpatialSketchMeshClient : MonoBehaviour
             if (File.Exists(glbPath)) File.Delete(glbPath);
         }
     }
+    public void CaptureFrontRender()
+    {
+        if (mesh == null) return;
+        // Never leave the previous geometry's sketch visible if a new capture fails.
+        geometryPixels = null; FrontSketchPath = null;
+        if (sketchRefresh != null) { StopCoroutine(sketchRefresh); sketchRefresh = null; }
+        if (frontRenderImage != null) { frontRenderImage.texture = null; frontRenderImage.color = Color.clear; }
+        if (frontSketchTexture != null) Destroy(frontSketchTexture);
+        frontSketchTexture = null;
+        GameObject captureRoot = null;
+        RenderTexture target = null;
+        Material captureMaterial = null;
+        Texture2D captured = null;
+        Texture2D geometry = null;
+        RenderTexture geometryTarget = null;
+        Material geometryMaterial = null;
+        RenderTexture previousTarget = RenderTexture.active;
+        try
+        {
+            // Render an isolated geometry copy: headset placement and manipulation never
+            // affect this fixed three-quarter view. No scripts, strokes or UI are copied.
+            const int captureLayer = 31;
+            captureRoot = new GameObject("MeshFrontCapture");
+            captureRoot.hideFlags = HideFlags.HideAndDontSave;
+            var model = new GameObject("Geometry", typeof(MeshFilter), typeof(MeshRenderer));
+            model.transform.SetParent(captureRoot.transform, false);
+            model.layer = captureLayer;
+            model.GetComponent<MeshFilter>().sharedMesh = mesh;
+            Shader shader = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+            if (shader == null) throw new InvalidOperationException("Shader del render frontale non disponibile.");
+            captureMaterial = new Material(shader);
+            captureMaterial.color = new Color(0.65f, 0.65f, 0.65f);
+            model.GetComponent<MeshRenderer>().sharedMaterial = captureMaterial;
+            Bounds bounds = mesh.bounds;
+            float extent = Mathf.Max(bounds.size.x, Mathf.Max(bounds.size.y, bounds.size.z));
+            float normalization = 1f / Mathf.Max(extent, 0.0001f);
+            // Keep the capture far from the interactive scene, in a normalized unit box.
+            Vector3 origin = new Vector3(100f, 100f, 100f);
+            model.transform.localScale = Vector3.one * normalization;
+            model.transform.position = origin - bounds.center * normalization;
+            var cameraObject = new GameObject("ThreeQuarterCamera", typeof(Camera));
+            cameraObject.transform.SetParent(captureRoot.transform, false);
+            Camera camera = cameraObject.GetComponent<Camera>();
+            camera.enabled = false;
+            camera.stereoTargetEye = StereoTargetEyeMask.None;
+            camera.orthographic = true;
+            camera.aspect = 1f;
+            Quaternion view = Quaternion.Euler(20f, 30f, 0f);
+            Vector3 right = view * Vector3.right, up = view * Vector3.up;
+            Vector3 e = bounds.extents * normalization;
+            float horizontal = Mathf.Abs(right.x) * e.x + Mathf.Abs(right.y) * e.y + Mathf.Abs(right.z) * e.z;
+            float vertical = Mathf.Abs(up.x) * e.x + Mathf.Abs(up.y) * e.y + Mathf.Abs(up.z) * e.z;
+            camera.orthographicSize = Mathf.Max(horizontal, vertical) * 1.15f;
+            camera.orthographicSize = Mathf.Max(camera.orthographicSize, 0.01f);
+            camera.nearClipPlane = 0.01f;
+            camera.farClipPlane = 4f;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.white;
+            camera.cullingMask = 1 << captureLayer;
+            camera.transform.SetPositionAndRotation(origin - (view * Vector3.forward) * 2f, view);
+            var lightObject = new GameObject("CaptureLight", typeof(Light));
+            lightObject.transform.SetParent(captureRoot.transform, false);
+            Light light = lightObject.GetComponent<Light>();
+            light.type = LightType.Directional;
+            light.cullingMask = 1 << captureLayer;
+            light.intensity = 1.2f;
+            light.shadows = LightShadows.None;
+            light.transform.rotation = Quaternion.Euler(30f, -30f, 0f);
+            target = new RenderTexture(1024, 1024, 24, RenderTextureFormat.ARGB32);
+            target.Create();
+            camera.targetTexture = target;
+            camera.Render();
+            RenderTexture.active = target;
+            captured = new Texture2D(1024, 1024, TextureFormat.RGB24, false);
+            captured.ReadPixels(new Rect(0, 0, 1024, 1024), 0, 0);
+            captured.Apply(false);
+            string directory = Path.Combine(Application.persistentDataPath, "NeuralSketchResults");
+            Directory.CreateDirectory(directory);
+            string path = Path.Combine(directory, "mesh_front.png");
+            File.WriteAllBytes(path, captured.EncodeToPNG());
+            if (frontRenderTexture != null) Destroy(frontRenderTexture);
+            frontRenderTexture = captured; captured = null; FrontRenderPath = path;
+            Shader geometryShader = Resources.Load<Shader>("MeshSketchGeometry");
+            if (geometryShader == null || !geometryShader.isSupported)
+                throw new InvalidOperationException("Shader dei contorni non disponibile.");
+            geometryMaterial = new Material(geometryShader);
+            model.GetComponent<MeshRenderer>().sharedMaterial = geometryMaterial;
+            camera.backgroundColor = Color.clear;
+            camera.allowHDR = false;
+            camera.allowMSAA = false;
+            geometryTarget = new RenderTexture(1024, 1024, 24, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            geometryTarget.Create();
+            camera.targetTexture = geometryTarget;
+            camera.Render();
+            RenderTexture.active = geometryTarget;
+            geometry = new Texture2D(1024, 1024, TextureFormat.RGBAFloat, false, true);
+            geometry.ReadPixels(new Rect(0, 0, 1024, 1024), 0, 0);
+            geometry.Apply(false);
+            Color[] pixels = geometry.GetPixels();
+            bool hasGeometry = false;
+            foreach (Color pixel in pixels) if (pixel.a > 0.01f) { hasGeometry = true; break; }
+            if (!hasGeometry) throw new InvalidOperationException("La cattura geometrica è vuota.");
+            geometryPixels = pixels;
+            RebuildFrontSketch();
+            Debug.Log("[SpatialSketchMesh] Render a 3/4: " + path, this);
+        }
+        catch (Exception error) { Debug.LogWarning("Render a 3/4 non riuscito: " + error.Message, this); }
+        finally
+        {
+            RenderTexture.active = previousTarget;
+            if (captureRoot != null) { captureRoot.SetActive(false); Destroy(captureRoot); }
+            if (target != null) { target.Release(); Destroy(target); }
+            if (captureMaterial != null) Destroy(captureMaterial);
+            if (captured != null) Destroy(captured);
+            if (geometry != null) Destroy(geometry);
+            if (geometryTarget != null) { geometryTarget.Release(); Destroy(geometryTarget); }
+            if (geometryMaterial != null) Destroy(geometryMaterial);
+        }
+    }
+
+    public void SetSketchSensitivity(float value)
+    {
+        sketchSensitivity = Mathf.Clamp01(value);
+        QueueSketchRefresh();
+    }
+    public void SetSketchThickness(float value)
+    {
+        sketchThickness = Mathf.Clamp(Mathf.RoundToInt(value), 3, 6);
+        QueueSketchRefresh();
+    }
+    private void QueueSketchRefresh()
+    {
+        if (sketchRefresh != null) StopCoroutine(sketchRefresh);
+        sketchRefresh = StartCoroutine(RefreshSketchAfterDelay());
+    }
+    private IEnumerator RefreshSketchAfterDelay()
+    {
+        yield return new WaitForSecondsRealtime(0.2f);
+        sketchRefresh = null;
+        if (geometryPixels != null) RebuildFrontSketch();
+    }
+    private void RebuildFrontSketch()
+    {
+        if (geometryPixels == null) return;
+        const int size = 1024;
+        Color32[] pixels = ExtractSketch(geometryPixels, size, size, sketchSensitivity, sketchThickness);
+        var sketch = new Texture2D(size, size, TextureFormat.RGB24, false);
+        sketch.SetPixels32(pixels);
+        sketch.Apply(false);
+        try {
+            string path = Path.Combine(Application.persistentDataPath, "NeuralSketchResults", "mesh_front_sketch.png");
+            File.WriteAllBytes(path, sketch.EncodeToPNG());
+            if (frontSketchTexture != null) Destroy(frontSketchTexture);
+            frontSketchTexture = sketch; FrontSketchPath = path;
+            if (frontRenderImage != null) { frontRenderImage.texture = sketch; frontRenderImage.color = Color.white; }
+        } catch { Destroy(sketch); throw; }
+    }
+
+    // Pure pixel processing: background alpha is zero; foreground alpha stores linear depth.
+    public static Color32[] ExtractSketch(Color[] geometry, int width, int height, float sensitivity, int thickness)
+    {
+        if (width < 1 || height < 1 || geometry == null || geometry.Length != width * height)
+            throw new ArgumentException("Dimensioni della cattura geometrica non valide.");
+        bool[] edges = new bool[geometry.Length];
+        bool[] weakEdges = new bool[geometry.Length];
+        float normalThreshold = Mathf.Lerp(0.3f, 0.015f, Mathf.Clamp01(sensitivity));
+        float depthThreshold = Mathf.Lerp(0.03f, 0.002f, Mathf.Clamp01(sensitivity));
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+            int index = y * width + x;
+            Color centre = geometry[index];
+            if (centre.a <= 0.01f) continue;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = x + dx, ny = y + dy;
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) { edges[index] = true; continue; }
+                Color neighbour = geometry[ny * width + nx];
+                float r = centre.r - neighbour.r, g = centre.g - neighbour.g, b = centre.b - neighbour.b;
+                if (neighbour.a <= 0.01f || Mathf.Abs(centre.a - neighbour.a) > depthThreshold ||
+                    4f * (r * r + g * g + b * b) > normalThreshold * normalThreshold) {
+                    edges[index] = true;
+                }
+                // A lower threshold only contributes when connected to a strong contour.
+                if (neighbour.a > 0.01f && (Mathf.Abs(centre.a - neighbour.a) > depthThreshold * 0.55f ||
+                    4f * (r * r + g * g + b * b) > normalThreshold * normalThreshold * 0.55f * 0.55f))
+                    weakEdges[index] = true;
+            }
+        }
+        RecoverConnectedEdges(edges, weakEdges, width, height);
+        edges = CloseSmallEdgeGaps(edges, width, height);
+        // Separable dilation gives an explicit line width of 3..6 pixels.
+        int lineWidth = Mathf.Clamp(thickness, 3, 6), before = (lineWidth - 1) / 2, after = lineWidth / 2;
+        bool[] horizontal = new bool[edges.Length];
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+            for (int dx = -before; dx <= after; dx++)
+                if (x + dx >= 0 && x + dx < width && edges[y * width + x + dx]) { horizontal[y * width + x] = true; break; }
+        var output = new Color32[edges.Length];
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+            bool black = false;
+            for (int dy = -before; dy <= after; dy++)
+                if (y + dy >= 0 && y + dy < height && horizontal[(y + dy) * width + x]) { black = true; break; }
+            byte value = black ? (byte)0 : (byte)255;
+            output[y * width + x] = new Color32(value, value, value, 255);
+        }
+        return output;
+    }
+
+    public static void RecoverConnectedEdges(bool[] edges, bool[] weakEdges, int width, int height)
+    {
+        if (edges == null || weakEdges == null || width < 1 || height < 1 ||
+            edges.Length != width * height || weakEdges.Length != edges.Length)
+            throw new ArgumentException("Dimensioni dei bordi non valide.");
+        var queue = new int[edges.Length];
+        int head = 0, tail = 0;
+        for (int i = 0; i < edges.Length; i++) if (edges[i]) queue[tail++] = i;
+        while (head < tail) {
+            int current = queue[head++], x = current % width, y = current / width;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                int nx = x + dx, ny = y + dy;
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+                int neighbour = ny * width + nx;
+                if (edges[neighbour] || !weakEdges[neighbour]) continue;
+                edges[neighbour] = true;
+                queue[tail++] = neighbour;
+            }
+        }
+    }
+
+    public static bool[] CloseSmallEdgeGaps(bool[] edges, int width, int height)
+    {
+        if (edges == null || width < 1 || height < 1 || edges.Length != width * height)
+            throw new ArgumentException("Dimensioni dei bordi non valide.");
+        // A single 3x3 closing reconnects 1-2 pixel gaps before line thickening.
+        var expanded = new bool[edges.Length];
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+            if (!edges[y * width + x]) continue;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                int nx = x + dx, ny = y + dy;
+                if (nx >= 0 && nx < width && ny >= 0 && ny < height) expanded[ny * width + nx] = true;
+            }
+        }
+        var closed = (bool[])edges.Clone();
+        for (int y = 1; y < height - 1; y++) for (int x = 1; x < width - 1; x++) {
+            bool filled = true;
+            for (int dy = -1; dy <= 1 && filled; dy++) for (int dx = -1; dx <= 1; dx++)
+                if (!expanded[(y + dy) * width + x + dx]) { filled = false; break; }
+            if (filled) closed[y * width + x] = true;
+        }
+        return closed;
+    }
+
     private static Bounds PreviewBounds(GameObject model)
     {
         var renderers = model.GetComponentsInChildren<Renderer>(true);
@@ -435,6 +751,12 @@ public sealed class SpatialSketchMeshClient : MonoBehaviour
         if (referenceImage != null) Destroy(referenceImage);
         referenceImage = null; referenceImagePath = null; currentMeshPath = null;
         if (textureImage != null) { textureImage.texture = null; textureImage.color = Color.clear; }
+        if (frontRenderImage != null) { frontRenderImage.texture = null; frontRenderImage.color = Color.clear; }
+        if (frontRenderTexture != null) Destroy(frontRenderTexture);
+        frontRenderTexture = null; FrontRenderPath = null;
+        if (frontSketchTexture != null) Destroy(frontSketchTexture);
+        frontSketchTexture = null; FrontSketchPath = null; geometryPixels = null;
+        if (sketchRefresh != null) { StopCoroutine(sketchRefresh); sketchRefresh = null; }
         originalMeshPath = null; originalServerUrl = null;
     }
     private void OnDestroy() { importCancellation?.Cancel(); if (activeRequest != null) activeRequest.Abort(); IsGenerating = false; ClearPreview(); }

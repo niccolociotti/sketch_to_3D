@@ -119,7 +119,8 @@ public class TrellisGenerationSceneController : MonoBehaviour
                 progressLabel.text = $"Elaborazione in corso | {elapsed:0} s";
             }
         }
-        if (!returningToDrawingScene && OVRInput.GetDown(backControllerButton))
+        // A is reserved for the right-hand UI ray.
+        if (!returningToDrawingScene && backControllerButton != OVRInput.RawButton.A && OVRInput.GetDown(backControllerButton))
         {
             ReturnToDrawingScene();
         }
@@ -831,6 +832,7 @@ public class TrellisGenerationSceneController : MonoBehaviour
         PositionPanelInFrontOfViewer(canvasObject.transform);
         canvasObject.transform.localScale = Vector3.one * 0.00065f;
         CreatePokeCanvasInteraction(canvasObject.transform, canvas, canvasRect.sizeDelta);
+        QuestCanvasRay.Install(canvas, null);
 
         CanvasScaler scaler = canvasObject.GetComponent<CanvasScaler>();
         scaler.dynamicPixelsPerUnit = 20f;
